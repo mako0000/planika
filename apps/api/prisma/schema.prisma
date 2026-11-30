@@ -1,0 +1,1105 @@
+// ПЛАНИКА — схема БД (MVP). Источник истины для модели данных.
+//
+// Термины — GLOSSARY.md. Решения — docs/adr/.
+// Таблицы и колонки в БД — snake_case (@@map / @map), в коде — camelCase.
+// Деньги — Decimal(12,2) в рублях.
+// CHECK-ограничения Prisma не описывает: они дописаны вручную в конец
+// migrations/*_init/migration.sql (Prisma их не удаляет при последующих миграциях).
+//
+// Поля-«акторы» (кто назначил цену, кто опубликовал и т. п.) хранятся как uuid
+// без внешнего ключа: пользователи не удаляются физически, а только обезличиваются (Q49),
+// а связи ради одного аудита сильно раздули бы модель User.
+//
+// Модели с пометкой [R2] заведены заранее, в MVP не используются.
+
+generator client {
+  provider        = "prisma-client"
+  output          = "../src/generated/prisma"
+  moduleFormat    = "esm"
+  previewFeatures = ["partialIndexes"]
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ============================================================================
+// Перечисления
+// ============================================================================
+
+enum AuthProvider {
+  telegram
+  email
+  phone
+}
+
+enum ConsentKind {
+  privacy_policy
+  terms
+  marketing
+}
+
+enum StaffRole {
+  admin
+  platform_owner
+}
+
+enum ContractorLegalForm {
+  company
+  ip
+  self_employed
+  platform // ПЛАНИКА (ADR 0001)
+}
+
+enum ContractorStatus {
+  pending
+  approved
+  rejected
+  suspended
+}
+
+enum ContractorMemberRole {
+  lead // приглашает остальных сотрудников (Q36)
+  member
+}
+
+enum PropertyKind {
+  residential
+  non_residential
+}
+
+enum PropertyMemberRole {
+  editor
+  viewer
+}
+
+enum PublicationStatus {
+  draft
+  published
+  archived
+}
+
+enum AnswerKind {
+  single
+  multi
+  text
+}
+
+// Вопрос анкеты, ответ на который выбирает Алгоритм (Q26).
+enum SystemField {
+  region
+  property_kind
+  scenario
+}
+
+enum TaskMaterialKind {
+  text
+  image
+  video
+  link
+  template
+}
+
+enum RouteStatus {
+  active
+  completed
+  superseded
+  abandoned
+}
+
+// «Ожидает предыдущих» не хранится — вычисляется (Q20).
+enum RouteTaskStatus {
+  not_started
+  in_progress
+  done
+  skipped
+}
+
+enum RouteTaskOrigin {
+  algorithm
+  manual // добавлена администратором (Q22)
+}
+
+enum RouteTaskEventKind {
+  status_changed
+  rejection
+  reset_by_rejection
+  attention_set
+  attention_cleared
+  relevance_changed
+  hidden
+  unhidden
+}
+
+// Q32 + спор (Q44).
+enum OrderStatus {
+  requested
+  priced
+  terms_confirmed
+  paid
+  assigned
+  in_progress
+  result_submitted
+  accepted
+  closed
+  cancelled
+  disputed
+}
+
+enum OrderDocumentPurpose {
+  source
+  result
+}
+
+enum DocumentRequestStatus {
+  open
+  fulfilled
+  cancelled
+}
+
+enum ExtensionStatus {
+  pending
+  approved
+  rejected
+}
+
+enum DisputeStatus {
+  open
+  resolved
+}
+
+enum MilestoneStatus {
+  pending
+  paid
+  result_submitted
+  accepted
+}
+
+enum MoneyMethod {
+  manual // MVP (Q11, Q43)
+  safe_deal // [R2]
+}
+
+enum ChatKind {
+  order
+  support
+}
+
+enum NotificationChannel {
+  telegram
+  email
+  in_app
+  push
+}
+
+enum NotificationStatus {
+  pending
+  sent
+  failed
+}
+
+// ============================================================================
+// Пользователи и доступ
+// ============================================================================
+
+// Роль Клиента есть у каждого пользователя неявно; персонал — PlatformStaff,
+// исполнители — ContractorMember (Q35).
+model User {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  displayName  String?   @map("display_name")
+  contactEmail String?   @map("contact_email") // контакт, не способ входа
+  contactPhone String?   @map("contact_phone") // вход по SMS — позже (Q40)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  deletedAt    DateTime? @map("deleted_at") @db.Timestamptz(6) // Q49
+  anonymizedAt DateTime? @map("anonymized_at") @db.Timestamptz(6)
+
+  authIdentities        AuthIdentity[]
+  consents              Consent[]
+  staff                 PlatformStaff?
+  acquisitionSource     AcquisitionSource?
+  contractorMemberships ContractorMember[]
+  properties            Property[]
+  propertyMemberships   PropertyMember[]
+  ordersAsClient        Order[]            @relation("OrderClient")
+  ordersAsAssignee      Order[]            @relation("OrderAssignee")
+  supportChat           Chat?
+  chatMessages          ChatMessage[]
+  chatReadStates        ChatReadState[]
+  notifications         Notification[]
+
+  @@map("users")
+}
+
+// Способы входа, привязанные к одному аккаунту.
+model AuthIdentity {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId          String       @map("user_id") @db.Uuid
+  provider        AuthProvider
+  providerSubject String       @map("provider_subject") // telegram id / email / телефон
+  verifiedAt      DateTime?    @map("verified_at") @db.Timestamptz(6)
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerSubject])
+  @@map("auth_identities")
+}
+
+// Одноразовый код входа по email. Хранится только хеш.
+model AuthCode {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email      String
+  codeHash   String    @map("code_hash")
+  attempts   Int       @default(0)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(6)
+  consumedAt DateTime? @map("consumed_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([email, createdAt])
+  @@map("auth_codes")
+}
+
+model Consent {
+  id         String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId     String      @map("user_id") @db.Uuid
+  kind       ConsentKind
+  docVersion String      @map("doc_version")
+  grantedAt  DateTime    @default(now()) @map("granted_at") @db.Timestamptz(6)
+  revokedAt  DateTime?   @map("revoked_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@map("consents")
+}
+
+// Администраторы и Владелец платформы (Q47).
+model PlatformStaff {
+  userId    String    @id @map("user_id") @db.Uuid
+  role      StaffRole
+  grantedBy String?   @map("granted_by") @db.Uuid
+  grantedAt DateTime  @default(now()) @map("granted_at") @db.Timestamptz(6)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@map("platform_staff")
+}
+
+// Источник привлечения, фиксируется при регистрации (Q45). В R2 добавится partnerId.
+model AcquisitionSource {
+  userId             String   @id @map("user_id") @db.Uuid
+  utmSource          String?  @map("utm_source")
+  utmMedium          String?  @map("utm_medium")
+  utmCampaign        String?  @map("utm_campaign")
+  utmContent         String?  @map("utm_content")
+  promoCode          String?  @map("promo_code")
+  telegramStartParam String?  @map("telegram_start_param")
+  referrerUrl        String?  @map("referrer_url")
+  capturedAt         DateTime @default(now()) @map("captured_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@map("acquisition_sources")
+}
+
+// ============================================================================
+// Справочники и настройки
+// ============================================================================
+
+model Region {
+  code     String  @id // 'moscow'
+  name     String
+  isActive Boolean @default(false) @map("is_active")
+
+  properties Property[]
+  algorithms Algorithm[]
+
+  @@map("regions")
+}
+
+model Scenario {
+  code String @id // 'planned' | 'completed' | 'acceptance'
+  name String
+
+  algorithms Algorithm[]
+
+  @@map("scenarios")
+}
+
+model DocumentCategory {
+  code     String @id
+  name     String
+  position Int    @default(0)
+
+  documents        Document[]
+  taskRequirements TaskDocumentRequirement[]
+
+  @@map("document_categories")
+}
+
+// Срок хранения документов (Q31), порог маржи и т. п.
+model PlatformSetting {
+  key       String   @id
+  value     Json
+  updatedBy String?  @map("updated_by") @db.Uuid
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("platform_settings")
+}
+
+// ============================================================================
+// Исполнители
+// ============================================================================
+
+model Contractor {
+  id           String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name         String
+  legalForm    ContractorLegalForm @map("legal_form")
+  inn          String?
+  legalDetails Json                @default("{}") @map("legal_details")
+  status       ContractorStatus    @default(pending)
+  approvedBy   String?             @map("approved_by") @db.Uuid
+  approvedAt   DateTime?           @map("approved_at") @db.Timestamptz(6)
+  createdAt    DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  members  ContractorMember[]
+  services ContractorService[]
+  orders   Order[]
+  payouts  Payout[]
+
+  // ПЛАНИКА — ровно один исполнитель с legalForm = platform (ADR 0001).
+  @@unique([legalForm], map: "contractors_single_platform", where: raw("legal_form = 'platform'"))
+  @@map("contractors")
+}
+
+model ContractorMember {
+  id           String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  contractorId String               @map("contractor_id") @db.Uuid
+  userId       String               @map("user_id") @db.Uuid
+  role         ContractorMemberRole
+  invitedBy    String?              @map("invited_by") @db.Uuid
+  createdAt    DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  disabledAt   DateTime?            @map("disabled_at") @db.Timestamptz(6)
+  disabledBy   String?              @map("disabled_by") @db.Uuid
+
+  contractor Contractor @relation(fields: [contractorId], references: [id])
+  user       User       @relation(fields: [userId], references: [id])
+
+  @@unique([contractorId, userId])
+  @@index([userId])
+  @@map("contractor_members")
+}
+
+// ============================================================================
+// Объекты
+// ============================================================================
+
+// Объект. Может быть облегчённым — из каталога, без маршрута (Q23).
+// regionCode и kind — кеш ответов анкеты.
+model Property {
+  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  clientUserId String        @map("client_user_id") @db.Uuid
+  title        String?
+  address      String
+  regionCode   String?       @map("region_code")
+  kind         PropertyKind? @map("property_kind")
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  deletedAt    DateTime?     @map("deleted_at") @db.Timestamptz(6)
+
+  client    User             @relation(fields: [clientUserId], references: [id])
+  region    Region?          @relation(fields: [regionCode], references: [code])
+  members   PropertyMember[]
+  answers   PropertyAnswer[]
+  routes    Route[]
+  documents Document[]
+  orders    Order[]
+
+  @@index([clientUserId])
+  @@map("properties")
+}
+
+// Участник объекта (Q24). userId пуст, пока приглашение не принято.
+model PropertyMember {
+  id          String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  propertyId  String             @map("property_id") @db.Uuid
+  userId      String?            @map("user_id") @db.Uuid
+  inviteToken String?            @unique @map("invite_token")
+  role        PropertyMemberRole
+  invitedBy   String             @map("invited_by") @db.Uuid
+  invitedAt   DateTime           @default(now()) @map("invited_at") @db.Timestamptz(6)
+  acceptedAt  DateTime?          @map("accepted_at") @db.Timestamptz(6)
+  revokedAt   DateTime?          @map("revoked_at") @db.Timestamptz(6)
+
+  property Property @relation(fields: [propertyId], references: [id])
+  user     User?    @relation(fields: [userId], references: [id])
+
+  @@unique([propertyId, userId], map: "property_members_active", where: raw("revoked_at IS NULL AND user_id IS NOT NULL"))
+  @@index([userId])
+  @@map("property_members")
+}
+
+// ============================================================================
+// Анкета — версионируется отдельно от Алгоритма (Q15, Q27)
+// ============================================================================
+//
+// Формат условий (visibilityCondition), Q16 — ИЛИ групп, внутри группы И:
+//   {"any": [ {"all": [ {"q": "<question_key>", "in": ["<option_key>", ...]} ]} ]}
+//   null — показывать всегда.
+// Условия ссылаются на стабильные ключи; публикация проверяет, что ключи существуют (ADR 0002).
+
+model QuestionnaireVersion {
+  id          String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  version     Int               @unique
+  status      PublicationStatus @default(draft)
+  publishedAt DateTime?         @map("published_at") @db.Timestamptz(6)
+  publishedBy String?           @map("published_by") @db.Uuid
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  questions Question[]
+  answers   PropertyAnswer[]
+
+  @@unique([status], map: "questionnaire_single_published", where: raw("status = 'published'"))
+  @@map("questionnaire_versions")
+}
+
+model Question {
+  id                     String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  questionnaireVersionId String       @map("questionnaire_version_id") @db.Uuid
+  key                    String
+  text                   String
+  helpText               String?      @map("help_text")
+  answerKind             AnswerKind   @map("answer_kind")
+  isRequired             Boolean      @default(true) @map("is_required")
+  systemField            SystemField? @map("system_field")
+  visibilityCondition    Json?        @map("visibility_condition")
+  position               Int
+
+  questionnaireVersion QuestionnaireVersion @relation(fields: [questionnaireVersionId], references: [id], onDelete: Cascade)
+  options              QuestionOption[]
+
+  @@unique([questionnaireVersionId, key])
+  @@map("questions")
+}
+
+// systemValue — значение для systemField: код региона / тип помещения / код сценария.
+model QuestionOption {
+  id          String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  questionId  String  @map("question_id") @db.Uuid
+  key         String
+  label       String
+  systemValue String? @map("system_value")
+  position    Int
+
+  question Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  @@unique([questionId, key])
+  @@map("question_options")
+}
+
+// Ответы принадлежат Объекту и хранятся по ключам, а не по id вопросов (Q28).
+model PropertyAnswer {
+  propertyId             String   @map("property_id") @db.Uuid
+  questionKey            String   @map("question_key")
+  optionKeys             String[] @default([]) @map("option_keys")
+  textValue              String?  @map("text_value")
+  questionnaireVersionId String   @map("questionnaire_version_id") @db.Uuid
+  answeredBy             String   @map("answered_by") @db.Uuid
+  answeredAt             DateTime @default(now()) @map("answered_at") @db.Timestamptz(6)
+
+  property             Property             @relation(fields: [propertyId], references: [id])
+  questionnaireVersion QuestionnaireVersion @relation(fields: [questionnaireVersionId], references: [id])
+
+  @@id([propertyId, questionKey])
+  @@map("property_answers")
+}
+
+// ============================================================================
+// Алгоритм — шаблон, версионируется (ADR 0002)
+// ============================================================================
+
+// Алгоритм однозначно определяется парой (регион, сценарий) (Q14).
+model Algorithm {
+  id           String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  regionCode   String @map("region_code")
+  scenarioCode String @map("scenario_code")
+  title        String
+
+  region   Region             @relation(fields: [regionCode], references: [code])
+  scenario Scenario           @relation(fields: [scenarioCode], references: [code])
+  versions AlgorithmVersion[]
+
+  @@unique([regionCode, scenarioCode])
+  @@map("algorithms")
+}
+
+model AlgorithmVersion {
+  id          String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  algorithmId String            @map("algorithm_id") @db.Uuid
+  version     Int
+  status      PublicationStatus @default(draft)
+  changeNote  String?           @map("change_note")
+  publishedAt DateTime?         @map("published_at") @db.Timestamptz(6)
+  publishedBy String?           @map("published_by") @db.Uuid
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  algorithm Algorithm @relation(fields: [algorithmId], references: [id])
+  stages    Stage[]
+  tasks     Task[]
+  routes    Route[]
+
+  @@unique([algorithmId, version])
+  @@unique([algorithmId], map: "algorithm_single_published", where: raw("status = 'published'"))
+  @@map("algorithm_versions")
+}
+
+model Stage {
+  id                  String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  algorithmVersionId  String @map("algorithm_version_id") @db.Uuid
+  key                 String
+  title               String
+  visibilityCondition Json?  @map("visibility_condition")
+  position            Int
+
+  algorithmVersion AlgorithmVersion @relation(fields: [algorithmVersionId], references: [id], onDelete: Cascade)
+  tasks            Task[]
+
+  @@unique([algorithmVersionId, key])
+  @@map("stages")
+}
+
+// rejectionReturnTaskKey — куда откатывать маршрут при отказе (Q21); только у задач-заявлений.
+model Task {
+  id                      String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  algorithmVersionId      String  @map("algorithm_version_id") @db.Uuid
+  stageId                 String  @map("stage_id") @db.Uuid
+  key                     String
+  title                   String
+  description             String?
+  isRequired              Boolean @default(true) @map("is_required")
+  recommendedDurationDays Int?    @map("recommended_duration_days")
+  skipWarning             String? @map("skip_warning")
+  visibilityCondition     Json?   @map("visibility_condition")
+  rejectionReturnTaskKey  String? @map("rejection_return_task_key")
+  position                Int
+
+  algorithmVersion     AlgorithmVersion          @relation(fields: [algorithmVersionId], references: [id], onDelete: Cascade)
+  stage                Stage                     @relation(fields: [stageId], references: [id], onDelete: Cascade)
+  dependsOn            TaskDependency[]          @relation("TaskDependent")
+  dependents           TaskDependency[]          @relation("TaskPrerequisite")
+  materials            TaskMaterial[]
+  documentRequirements TaskDocumentRequirement[]
+  services             TaskService[]
+
+  @@unique([algorithmVersionId, key])
+  @@map("tasks")
+}
+
+// Последовательные зависимости; задачи без общих зависимостей идут параллельно.
+model TaskDependency {
+  taskId          String @map("task_id") @db.Uuid
+  dependsOnTaskId String @map("depends_on_task_id") @db.Uuid
+
+  task      Task @relation("TaskDependent", fields: [taskId], references: [id], onDelete: Cascade)
+  dependsOn Task @relation("TaskPrerequisite", fields: [dependsOnTaskId], references: [id], onDelete: Cascade)
+
+  @@id([taskId, dependsOnTaskId])
+  @@map("task_dependencies")
+}
+
+// Инструкции и шаблоны задачи.
+model TaskMaterial {
+  id         String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  taskId     String           @map("task_id") @db.Uuid
+  kind       TaskMaterialKind
+  title      String?
+  body       String?
+  url        String?
+  storageKey String?          @map("storage_key")
+  position   Int
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@map("task_materials")
+}
+
+model TaskDocumentRequirement {
+  id           String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  taskId       String  @map("task_id") @db.Uuid
+  categoryCode String  @map("category_code")
+  isRequired   Boolean @default(true) @map("is_required")
+  note         String?
+
+  task     Task             @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  category DocumentCategory @relation(fields: [categoryCode], references: [code])
+
+  @@map("task_document_requirements")
+}
+
+// Рекомендованные услуги задачи (Q48).
+model TaskService {
+  taskId    String @map("task_id") @db.Uuid
+  serviceId String @map("service_id") @db.Uuid
+
+  task    Task    @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  service Service @relation(fields: [serviceId], references: [id])
+
+  @@id([taskId, serviceId])
+  @@map("task_services")
+}
+
+// ============================================================================
+// Маршрут — экземпляр Алгоритма для Объекта
+// ============================================================================
+
+model Route {
+  id                 String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  propertyId         String      @map("property_id") @db.Uuid
+  algorithmVersionId String      @map("algorithm_version_id") @db.Uuid
+  status             RouteStatus @default(active)
+  startedAt          DateTime    @default(now()) @map("started_at") @db.Timestamptz(6)
+  finishedAt         DateTime?   @map("finished_at") @db.Timestamptz(6)
+
+  property         Property         @relation(fields: [propertyId], references: [id])
+  algorithmVersion AlgorithmVersion @relation(fields: [algorithmVersionId], references: [id])
+  tasks            RouteTask[]
+
+  // Один активный Маршрут на Объект (Q13).
+  @@unique([propertyId], map: "routes_single_active", where: raw("status = 'active'"))
+  @@index([propertyId])
+  @@map("routes")
+}
+
+// Состояние задачи в маршруте по стабильному taskKey.
+//  * isRelevant = false — «неактуальна» после смены анкеты, статус сохраняется (Q18);
+//  * needsAttention — флаг поверх статуса (Q20);
+//  * origin = manual / hiddenByAdmin — правки админа, переживают перестройку (Q22).
+model RouteTask {
+  id                String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  routeId           String          @map("route_id") @db.Uuid
+  taskKey           String          @map("task_key")
+  status            RouteTaskStatus @default(not_started)
+  isRelevant        Boolean         @default(true) @map("is_relevant")
+  needsAttention    Boolean         @default(false) @map("needs_attention")
+  attentionReason   String?         @map("attention_reason")
+  origin            RouteTaskOrigin @default(algorithm)
+  hiddenByAdmin     Boolean         @default(false) @map("hidden_by_admin")
+  // поля ручной задачи (origin = manual)
+  manualStageKey    String?         @map("manual_stage_key")
+  manualTitle       String?         @map("manual_title")
+  manualDescription String?         @map("manual_description")
+  manualDependsOn   String[]        @default([]) @map("manual_depends_on")
+  statusChangedAt   DateTime?       @map("status_changed_at") @db.Timestamptz(6)
+  statusChangedBy   String?         @map("status_changed_by") @db.Uuid
+
+  route         Route              @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  events        RouteTaskEvent[]
+  documentLinks DocumentTaskLink[]
+  orders        Order[]
+
+  @@unique([routeId, taskKey])
+  @@map("route_tasks")
+}
+
+// История задачи. Действия клиента видны здесь, а не в AuditLog (Q46).
+model RouteTaskEvent {
+  id          String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  routeTaskId String             @map("route_task_id") @db.Uuid
+  kind        RouteTaskEventKind
+  fromStatus  RouteTaskStatus?   @map("from_status")
+  toStatus    RouteTaskStatus?   @map("to_status")
+  actorUserId String?            @map("actor_user_id") @db.Uuid
+  note        String?
+  createdAt   DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  routeTask RouteTask @relation(fields: [routeTaskId], references: [id], onDelete: Cascade)
+
+  @@index([routeTaskId, createdAt])
+  @@map("route_task_events")
+}
+
+// ============================================================================
+// Документы (Q29–Q31)
+// ============================================================================
+
+model Document {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  propertyId   String    @map("property_id") @db.Uuid
+  categoryCode String?   @map("category_code")
+  title        String
+  receivedOn   DateTime? @map("received_on") @db.Date
+  validUntil   DateTime? @map("valid_until") @db.Date // предупреждения о сроке — R2 (Q42)
+  createdBy    String    @map("created_by") @db.Uuid
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  deletedAt    DateTime? @map("deleted_at") @db.Timestamptz(6) // мягкое удаление: сразу недоступен
+  deletedBy    String?   @map("deleted_by") @db.Uuid
+  purgeAfter   DateTime? @map("purge_after") @db.Timestamptz(6) // физическое удаление файлов
+
+  property          Property               @relation(fields: [propertyId], references: [id])
+  category          DocumentCategory?      @relation(fields: [categoryCode], references: [code])
+  files             DocumentFile[]
+  taskLinks         DocumentTaskLink[]
+  orderLinks        OrderDocument[]
+  fulfilledRequests OrderDocumentRequest[]
+  chatMessages      ChatMessage[]
+
+  @@index([propertyId])
+  @@map("documents")
+}
+
+// Замена файла создаёт новую строку — история загрузок сохраняется.
+model DocumentFile {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  documentId   String    @map("document_id") @db.Uuid
+  storageKey   String    @unique @map("storage_key")
+  originalName String    @map("original_name")
+  mimeType     String    @map("mime_type")
+  sizeBytes    BigInt    @map("size_bytes")
+  sha256       String
+  uploadedBy   String    @map("uploaded_by") @db.Uuid
+  uploadedAt   DateTime  @default(now()) @map("uploaded_at") @db.Timestamptz(6)
+  purgedAt     DateTime? @map("purged_at") @db.Timestamptz(6)
+
+  document Document @relation(fields: [documentId], references: [id])
+
+  @@index([documentId, uploadedAt])
+  @@map("document_files")
+}
+
+model DocumentTaskLink {
+  documentId  String @map("document_id") @db.Uuid
+  routeTaskId String @map("route_task_id") @db.Uuid
+
+  document  Document  @relation(fields: [documentId], references: [id])
+  routeTask RouteTask @relation(fields: [routeTaskId], references: [id])
+
+  @@id([documentId, routeTaskId])
+  @@map("document_task_links")
+}
+
+// ============================================================================
+// Услуги и заказы
+// ============================================================================
+
+model Service {
+  id                  String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code                String   @unique
+  title               String
+  description         String?
+  performerTitle      String?  @map("performer_title") // «эксперт», «кадастровый инженер»…
+  priceFrom           Decimal? @map("price_from") @db.Decimal(12, 2)
+  typicalDurationDays Int?     @map("typical_duration_days")
+  requiredDocuments   String?  @map("required_documents")
+  isActive            Boolean  @default(true) @map("is_active")
+  position            Int      @default(0)
+
+  contractors  ContractorService[]
+  taskServices TaskService[]
+  orders       Order[]
+
+  @@map("services")
+}
+
+// Специализации исполнителя = услуги, которые он оказывает, с согласованной стоимостью.
+model ContractorService {
+  contractorId String   @map("contractor_id") @db.Uuid
+  serviceId    String   @map("service_id") @db.Uuid
+  agreedCost   Decimal? @map("agreed_cost") @db.Decimal(12, 2)
+
+  contractor Contractor @relation(fields: [contractorId], references: [id])
+  service    Service    @relation(fields: [serviceId], references: [id])
+
+  @@id([contractorId, serviceId])
+  @@map("contractor_services")
+}
+
+// clientPrice − workCost − комиссии − возвраты = доход платформы (§10.2).
+// workCost видит только Владелец платформы (Q47) — проверяется в API.
+model Order {
+  id                String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number            BigInt      @unique @default(autoincrement()) // номер для людей
+  propertyId        String      @map("property_id") @db.Uuid
+  clientUserId      String      @map("client_user_id") @db.Uuid
+  serviceId         String      @map("service_id") @db.Uuid
+  sourceRouteTaskId String?     @map("source_route_task_id") @db.Uuid // заказ из задачи (Q48)
+  status            OrderStatus @default(requested)
+  clientComment     String?     @map("client_comment")
+  clientPrice       Decimal?    @map("client_price") @db.Decimal(12, 2)
+  workCost          Decimal?    @map("work_cost") @db.Decimal(12, 2)
+  pricedBy          String?     @map("priced_by") @db.Uuid
+  pricedAt          DateTime?   @map("priced_at") @db.Timestamptz(6)
+  termsConfirmedAt  DateTime?   @map("terms_confirmed_at") @db.Timestamptz(6)
+  contractorId      String?     @map("contractor_id") @db.Uuid
+  assigneeUserId    String?     @map("assignee_user_id") @db.Uuid // сотрудник исполнителя
+  assignedBy        String?     @map("assigned_by") @db.Uuid
+  assignedAt        DateTime?   @map("assigned_at") @db.Timestamptz(6)
+  deadlineAt        DateTime?   @map("deadline_at") @db.Timestamptz(6)
+  cancelReason      String?     @map("cancel_reason")
+  createdAt         DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  closedAt          DateTime?   @map("closed_at") @db.Timestamptz(6)
+
+  property           Property                 @relation(fields: [propertyId], references: [id])
+  client             User                     @relation("OrderClient", fields: [clientUserId], references: [id])
+  service            Service                  @relation(fields: [serviceId], references: [id])
+  sourceRouteTask    RouteTask?               @relation(fields: [sourceRouteTaskId], references: [id])
+  contractor         Contractor?              @relation(fields: [contractorId], references: [id])
+  assignee           User?                    @relation("OrderAssignee", fields: [assigneeUserId], references: [id])
+  statusEvents       OrderStatusEvent[]
+  documents          OrderDocument[]
+  documentRequests   OrderDocumentRequest[]
+  deadlineExtensions OrderDeadlineExtension[]
+  disputes           Dispute[]
+  milestones         OrderMilestone[]
+  payments           Payment[]
+  payouts            Payout[]
+  chat               Chat?
+
+  @@index([contractorId, status])
+  @@index([status, createdAt])
+  @@index([propertyId])
+  @@map("orders")
+}
+
+model OrderStatusEvent {
+  id          String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId     String       @map("order_id") @db.Uuid
+  fromStatus  OrderStatus? @map("from_status")
+  toStatus    OrderStatus  @map("to_status")
+  actorUserId String?      @map("actor_user_id") @db.Uuid
+  note        String?
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  order Order @relation(fields: [orderId], references: [id])
+
+  @@index([orderId, createdAt])
+  @@map("order_status_events")
+}
+
+// Исходные документы и результаты заказа. Исполнитель видит только их (Q30).
+model OrderDocument {
+  orderId    String               @map("order_id") @db.Uuid
+  documentId String               @map("document_id") @db.Uuid
+  purpose    OrderDocumentPurpose
+  attachedBy String               @map("attached_by") @db.Uuid
+  attachedAt DateTime             @default(now()) @map("attached_at") @db.Timestamptz(6)
+
+  order    Order    @relation(fields: [orderId], references: [id])
+  document Document @relation(fields: [documentId], references: [id])
+
+  @@id([orderId, documentId])
+  @@map("order_documents")
+}
+
+// Запрос исполнителем недостающих документов (§9).
+model OrderDocumentRequest {
+  id                  String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId             String                @map("order_id") @db.Uuid
+  requestedBy         String                @map("requested_by") @db.Uuid
+  description         String
+  status              DocumentRequestStatus @default(open)
+  fulfilledDocumentId String?               @map("fulfilled_document_id") @db.Uuid
+  createdAt           DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  order             Order     @relation(fields: [orderId], references: [id])
+  fulfilledDocument Document? @relation(fields: [fulfilledDocumentId], references: [id])
+
+  @@index([orderId])
+  @@map("order_document_requests")
+}
+
+// Продление срока применяется только после подтверждения (§22).
+model OrderDeadlineExtension {
+  id               String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId          String          @map("order_id") @db.Uuid
+  requestedBy      String          @map("requested_by") @db.Uuid
+  proposedDeadline DateTime        @map("proposed_deadline") @db.Timestamptz(6)
+  reason           String?
+  status           ExtensionStatus @default(pending)
+  decidedBy        String?         @map("decided_by") @db.Uuid
+  decidedAt        DateTime?       @map("decided_at") @db.Timestamptz(6)
+
+  order Order @relation(fields: [orderId], references: [id])
+
+  @@index([orderId])
+  @@map("order_deadline_extensions")
+}
+
+// Спор (Q44). Пока открыт — выплата запрещена (проверяется в API).
+model Dispute {
+  id                String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId           String        @map("order_id") @db.Uuid
+  openedBy          String        @map("opened_by") @db.Uuid
+  reason            String
+  orderStatusBefore OrderStatus   @map("order_status_before") // result_submitted | accepted — CHECK
+  status            DisputeStatus @default(open)
+  resolution        String?
+  resolvedBy        String?       @map("resolved_by") @db.Uuid
+  resolvedAt        DateTime?     @map("resolved_at") @db.Timestamptz(6)
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  order Order @relation(fields: [orderId], references: [id])
+
+  @@unique([orderId], map: "disputes_single_open", where: raw("status = 'open'"))
+  @@index([orderId])
+  @@map("disputes")
+}
+
+// [R2] Вехи заказа для поэтапной оплаты.
+model OrderMilestone {
+  id       String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId  String          @map("order_id") @db.Uuid
+  title    String
+  amount   Decimal         @db.Decimal(12, 2)
+  status   MilestoneStatus @default(pending)
+  position Int
+
+  order    Order     @relation(fields: [orderId], references: [id])
+  payments Payment[]
+
+  @@map("order_milestones")
+}
+
+// ============================================================================
+// Деньги — в MVP всё ручное (Q11, Q43)
+// ============================================================================
+
+model Payment {
+  id          String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId     String      @map("order_id") @db.Uuid
+  milestoneId String?     @map("milestone_id") @db.Uuid
+  method      MoneyMethod
+  amount      Decimal     @db.Decimal(12, 2)
+  providerFee Decimal     @default(0) @map("provider_fee") @db.Decimal(12, 2) // комиссия платёжного сервиса
+  externalRef String?     @map("external_ref")
+  paidAt      DateTime    @map("paid_at") @db.Timestamptz(6)
+  recordedBy  String?     @map("recorded_by") @db.Uuid
+  createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  order     Order           @relation(fields: [orderId], references: [id])
+  milestone OrderMilestone? @relation(fields: [milestoneId], references: [id])
+  refunds   Refund[]
+
+  @@index([orderId])
+  @@map("payments")
+}
+
+model Refund {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  paymentId  String   @map("payment_id") @db.Uuid
+  amount     Decimal  @db.Decimal(12, 2)
+  reason     String
+  refundedAt DateTime @map("refunded_at") @db.Timestamptz(6)
+  recordedBy String   @map("recorded_by") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  payment Payment @relation(fields: [paymentId], references: [id])
+
+  @@map("refunds")
+}
+
+model Payout {
+  id           String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId      String      @map("order_id") @db.Uuid
+  contractorId String      @map("contractor_id") @db.Uuid
+  method       MoneyMethod
+  amount       Decimal     @db.Decimal(12, 2)
+  paidAt       DateTime    @map("paid_at") @db.Timestamptz(6)
+  recordedBy   String?     @map("recorded_by") @db.Uuid
+  createdAt    DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  order      Order      @relation(fields: [orderId], references: [id])
+  contractor Contractor @relation(fields: [contractorId], references: [id])
+
+  @@index([orderId])
+  @@index([contractorId])
+  @@map("payouts")
+}
+
+// ============================================================================
+// Чаты (Q34)
+// ============================================================================
+
+// Участники чата заказа не хранятся: выводятся из заказа
+// (клиент, редакторы объекта, сотрудники исполнителя, администраторы).
+// clientUserId — только у чата поддержки; уникальность = один чат поддержки на клиента.
+model Chat {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind         ChatKind
+  orderId      String?  @unique @map("order_id") @db.Uuid
+  clientUserId String?  @unique @map("client_user_id") @db.Uuid
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  order      Order?          @relation(fields: [orderId], references: [id])
+  client     User?           @relation(fields: [clientUserId], references: [id])
+  messages   ChatMessage[]
+  readStates ChatReadState[]
+
+  @@map("chats")
+}
+
+model ChatMessage {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chatId       String    @map("chat_id") @db.Uuid
+  authorUserId String    @map("author_user_id") @db.Uuid
+  body         String
+  documentId   String?   @map("document_id") @db.Uuid // файл в сообщении — документ объекта
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  editedAt     DateTime? @map("edited_at") @db.Timestamptz(6)
+  deletedAt    DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  chat     Chat      @relation(fields: [chatId], references: [id])
+  author   User      @relation(fields: [authorUserId], references: [id])
+  document Document? @relation(fields: [documentId], references: [id])
+
+  @@index([chatId, createdAt])
+  @@map("chat_messages")
+}
+
+model ChatReadState {
+  chatId     String   @map("chat_id") @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  lastReadAt DateTime @map("last_read_at") @db.Timestamptz(6)
+
+  chat Chat @relation(fields: [chatId], references: [id])
+  user User @relation(fields: [userId], references: [id])
+
+  @@id([chatId, userId])
+  @@map("chat_read_states")
+}
+
+// ============================================================================
+// Уведомления и журнал
+// ============================================================================
+
+// Очередь исходящих уведомлений. MVP: Telegram и email, три события (Q41).
+model Notification {
+  id        String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String              @map("user_id") @db.Uuid
+  channel   NotificationChannel
+  event     String // 'chat_message' | 'order_status_changed' | 'order_created' …
+  payload   Json
+  status    NotificationStatus  @default(pending)
+  attempts  Int                 @default(0)
+  createdAt DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  sentAt    DateTime?           @map("sent_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([createdAt], map: "notifications_pending", where: raw("status = 'pending'"))
+  @@map("notifications")
+}
+
+// Журнал действий персонала и удалений документов (Q46). Только добавление.
+model AuditLog {
+  id          BigInt   @id @default(autoincrement())
+  actorUserId String?  @map("actor_user_id") @db.Uuid
+  action      String // 'route.task_hidden', 'algorithm.published', 'order.priced' …
+  entityType  String   @map("entity_type")
+  entityId    String?  @map("entity_id") @db.Uuid
+  before      Json?
+  after       Json?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([entityType, entityId, createdAt])
+  @@map("audit_logs")
+}
