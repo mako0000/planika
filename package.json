@@ -1,0 +1,16 @@
+{
+  "name": "planika",
+  "private": true,
+  "packageManager": "pnpm@12.23.0",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "db:up": "pnpm --filter @planika/api db:up",
+    "db:migrate": "pnpm --filter @planika/api db:migrate",
+    "db:seed": "pnpm --filter @planika/api db:seed",
+    "db:test:up": "pnpm --filter @planika/api db:test:up",
+    "test:e2e": "pnpm --filter @planika/api test:e2e",
+    "dev": "pnpm --parallel --filter \"./apps/*\" dev",
+    "build": "pnpm -r build",
+    "test": "pnpm -r test"
+  }
+}
