@@ -1,4 +1,8 @@
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
+// API на том же хосте, с которого открыта страница: так приложение работает и с localhost,
+// и с другого устройства в локальной сети. NEXT_PUBLIC_API_URL переопределяет адрес.
+const API_URL =
+  process.env.NEXT_PUBLIC_API_URL ||
+  (typeof window === 'undefined' ? 'http://localhost:4000' : `${window.location.protocol}//${window.location.hostname}:4000`);
 const TOKEN_KEY = 'planika.accessToken';
 
 export class ApiError extends Error {

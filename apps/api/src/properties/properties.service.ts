@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import type { AuthContext } from '../auth/auth.decorators.js';
@@ -42,9 +42,44 @@ export class PropertiesService {
     const where: Prisma.PropertyWhereInput = auth.staffRole
       ? { id, deletedAt: null }
       : { id, deletedAt: null, OR: [{ clientUserId: auth.userId }, this.activeMemberWhere(auth.userId)] };
-    const property = await this.prisma.property.findFirst({ where, select: propertySelect });
+    const property = await this.prisma.property.findFirst({
+      where,
+      select: {
+        ...propertySelect,
+        members: { where: { userId: auth.userId, revokedAt: null }, select: { role: true } },
+      },
+    });
     if (!property) throw new NotFoundException('Объект не найден');
-    return property;
+    const { members, ...rest } = property;
+    // Как пользователь связан с объектом — по этому фронтенд показывает или прячет действия.
+    const access =
+      property.clientUserId === auth.userId ? 'client' : (members[0]?.role ?? (auth.staffRole ? 'staff' : 'viewer'));
+    return { ...rest, access, canEdit: access !== 'viewer' };
+  }
+
+  /**
+   * Проверка доступа к объекту (Q24): смотреть могут клиент, участники и персонал;
+   * менять — клиент, редакторы и персонал. Нет доступа на просмотр — 404, на изменение — 403.
+   */
+  async assertAccess(auth: AuthContext, propertyId: string, mode: 'view' | 'edit'): Promise<void> {
+    const property = await this.prisma.property.findFirst({
+      where: { id: propertyId, deletedAt: null },
+      select: {
+        clientUserId: true,
+        members: {
+          where: { userId: auth.userId, revokedAt: null, acceptedAt: { not: null } },
+          select: { role: true },
+        },
+      },
+    });
+    if (!property) throw new NotFoundException('Объект не найден');
+    if (auth.staffRole || property.clientUserId === auth.userId) return;
+
+    const role = property.members[0]?.role;
+    if (!role) throw new NotFoundException('Объект не найден');
+    if (mode === 'edit' && role !== 'editor') {
+      throw new ForbiddenException('У вас доступ только на просмотр');
+    }
   }
 
   private activeMemberWhere(userId: string): Prisma.PropertyWhereInput {

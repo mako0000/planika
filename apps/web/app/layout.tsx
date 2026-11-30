@@ -15,7 +15,8 @@ export const viewport: Viewport = {
 
 export default function RootLayout({ children }: LayoutProps<'/'>) {
   return (
-    <html lang="ru">
+    // SDK Telegram до гидратации пишет CSS-переменные в style у <html> — это ожидаемо.
+    <html lang="ru" suppressHydrationWarning>
       <body>
         {/* SDK Telegram Mini App: вне Telegram просто ничего не делает. */}
         <Script src="https://telegram.org/js/telegram-web-app.js" strategy="beforeInteractive" />

@@ -2,6 +2,7 @@
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../src/generated/prisma/client.js';
 import { loadEnv, readConfig } from '../src/config.js';
+import { seedDemoContent } from './seed-demo-content.js';
 
 loadEnv();
 const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: readConfig().databaseUrl }) });
@@ -86,6 +87,8 @@ async function main() {
     update: { role: 'platform_owner', revokedAt: null },
     create: { userId: ownerId, role: 'platform_owner' },
   });
+
+  await seedDemoContent(prisma);
 
   console.log(`Сид готов. Владелец платформы: ${ownerEmail}`);
 }

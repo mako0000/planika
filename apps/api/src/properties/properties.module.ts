@@ -5,5 +5,6 @@ import { PropertiesService } from './properties.service.js';
 @Module({
   controllers: [PropertiesController],
   providers: [PropertiesService],
+  exports: [PropertiesService],
 })
 export class PropertiesModule {}

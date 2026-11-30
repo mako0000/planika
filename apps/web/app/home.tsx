@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from 'react';
 import { api, type Me } from '@/lib/api';
+import PropertyView from './property-view';
 
 interface Property {
   id: string;
@@ -25,6 +26,7 @@ export default function Home({ onLogout }: { onLogout: () => void }) {
   const [title, setTitle] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [openId, setOpenId] = useState<string | null>(null);
 
   useEffect(() => {
     Promise.all([api<Me>('/me'), api<Property[]>('/properties'), api<Service[]>('/services')])
@@ -45,12 +47,15 @@ export default function Home({ onLogout }: { onLogout: () => void }) {
       setProperties((prev) => [created, ...(prev ?? [])]);
       setAddress('');
       setTitle('');
+      setOpenId(created.id); // сразу к анкете
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось сохранить');
     } finally {
       setBusy(false);
     }
   };
+
+  if (openId) return <PropertyView propertyId={openId} onBack={() => setOpenId(null)} />;
 
   return (
     <>
@@ -68,10 +73,10 @@ export default function Home({ onLogout }: { onLogout: () => void }) {
         <p className="empty">Пока нет объектов. Добавьте первый — и мы построим маршрут согласования.</p>
       ) : (
         properties.map((p) => (
-          <div className="card" key={p.id}>
+          <button className="card card-button" key={p.id} onClick={() => setOpenId(p.id)}>
             <strong>{p.title ?? 'Объект'}</strong>
             <div className="meta">{p.address}</div>
-          </div>
+          </button>
         ))
       )}
 
